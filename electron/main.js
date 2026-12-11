@@ -1,6 +1,8 @@
 const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
+const { fileURLToPath } = require('url');
+const crypto = require('crypto');
 
 // Use ANGLE D3D11 backend - more stable on Windows while keeping WebGL working
 // This fixes "GPU state invalid after WaitForGetOffsetInRange" error
@@ -14,15 +16,39 @@ const startHidden = process.env.NEXORA_HIDDEN === '1';
 let pythonProcess;
 let appQuitting = false;
 let backendRestarts = 0; // reset once the backend stays up for a minute
+// Per-launch bearer used only between this Electron instance and its local backend.
+// It is never logged or persisted.
+const sessionToken = crypto.randomBytes(32).toString('base64url');
+
+function isTrustedRendererEvent(event) {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+    return !event.senderFrame || event.senderFrame === mainWindow.webContents.mainFrame;
+}
+
+function registerWindowCommand(channel, handler) {
+    ipcMain.on(channel, (event, ...args) => {
+        if (!isTrustedRendererEvent(event) || args.length !== 0) {
+            console.warn(`[IPC] Rejected ${channel} from an untrusted sender or with invalid arguments.`);
+            return;
+        }
+        handler();
+    });
+}
 
 function createWindow() {
+    const isDev = process.env.NODE_ENV !== 'production';
     mainWindow = new BrowserWindow({
         width: 1920,
         height: 1080,
         title: 'Nexora V2',
         webPreferences: {
-            nodeIntegration: true,
-            contextIsolation: false, // For simple IPC/Socket.IO usage
+            preload: path.join(__dirname, 'preload.js'),
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            webSecurity: true,
+            webviewTag: false,
+            allowRunningInsecureContent: false,
             backgroundThrottling: false, // keep listening for 'Hi Nexora' while hidden at login
         },
         backgroundColor: '#000000',
@@ -37,9 +63,24 @@ function createWindow() {
         return { action: 'deny' };
     });
 
-    // In dev, load Vite server. In prod, load index.html
-    const isDev = process.env.NODE_ENV !== 'production';
+    mainWindow.webContents.on('will-navigate', (event, url) => {
+        let allowed = false;
+        try {
+            const parsed = new URL(url);
+            const expectedFile = path.normalize(path.join(__dirname, '../dist/index.html'));
+            const localFile = parsed.protocol === 'file:' ? path.normalize(fileURLToPath(parsed)) : null;
+            allowed = localFile === expectedFile ||
+                (isDev && parsed.protocol === 'http:' && parsed.hostname === 'localhost' && parsed.port === '5173');
+        } catch (error) {
+            allowed = false;
+        }
+        if (!allowed) {
+            event.preventDefault();
+            console.warn(`[NAV] Blocked navigation to ${url}`);
+        }
+    });
 
+    // In dev, load Vite server. In prod, load index.html
     const loadFrontend = (retries = 3) => {
         const url = isDev ? 'http://localhost:5173' : null;
         const loadPromise = isDev
@@ -95,6 +136,7 @@ function startPythonBackend() {
 
     pythonProcess = spawn(pythonPath, [scriptPath], {
         cwd: path.join(__dirname, '../backend'),
+        env: { ...process.env, NEXORA_SESSION_TOKEN: sessionToken },
     });
 
     pythonProcess.on('error', (err) => {
@@ -128,11 +170,18 @@ function startPythonBackend() {
 }
 
 app.whenReady().then(() => {
-    ipcMain.on('window-minimize', () => {
+    ipcMain.handle('nexora-session-token', (event, ...args) => {
+        if (!isTrustedRendererEvent(event) || args.length !== 0) {
+            throw new Error('Unauthorized session bootstrap request');
+        }
+        return sessionToken;
+    });
+
+    registerWindowCommand('window-minimize', () => {
         if (mainWindow) mainWindow.minimize();
     });
 
-    ipcMain.on('window-maximize', () => {
+    registerWindowCommand('window-maximize', () => {
         if (mainWindow) {
             if (mainWindow.isMaximized()) {
                 mainWindow.unmaximize();
@@ -142,14 +191,14 @@ app.whenReady().then(() => {
         }
     });
 
-    ipcMain.on('window-show', () => {
+    registerWindowCommand('window-show', () => {
         if (!mainWindow) return;
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
         mainWindow.focus();
     });
 
-    ipcMain.on('window-close', () => {
+    registerWindowCommand('window-close', () => {
         if (mainWindow) mainWindow.close();
     });
 

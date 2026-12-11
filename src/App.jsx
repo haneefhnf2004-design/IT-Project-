@@ -20,13 +20,16 @@ import Boot from './components/holo/Boot';
 import Bluey from './components/holo/Bluey';
 import { HardwareStrip, ProcessList } from './components/holo/SystemPanel';
 
-const socket = io('http://localhost:8000');
-let ipcRenderer = null;
-try {
-    ipcRenderer = window.require('electron').ipcRenderer;
-} catch (e) {
-    console.warn('Electron IPC unavailable (running in a browser):', e.message);
-}
+const sessionBootstrap = typeof window !== 'undefined' ? window.nexora?.session : null;
+const sessionTokenPromise = sessionBootstrap?.getToken?.() || Promise.resolve(null);
+const socket = io('http://localhost:8000', { autoConnect: false });
+sessionTokenPromise.then((token) => {
+    socket.auth = { token };
+    socket.connect();
+}).catch(() => {
+    // Keep the existing offline UI state; no unauthenticated connection is attempted.
+});
+const windowControls = typeof window !== 'undefined' ? window.nexora?.windowControls : null;
 
 const TOOL_META = {
     read_emails: { label: 'Scanning inbox', icon: Mail },
@@ -190,6 +193,7 @@ function App() {
         });
         // Real approval gate (the old UI auto-approved every request).
         socket.on('tool_confirmation_request', (d) => { if (d?.id) { sfx.alert(); setConfirmQueue((q) => [...q, d]); } });
+        socket.on('action_confirmation_request', (d) => { if (d?.id && d?.action) { sfx.alert(); setConfirmQueue((q) => [...q, d]); } });
         socket.on('widget_update', (d) => {
             if (!d?.type) return;
             if (d.type === 'task') {
@@ -219,7 +223,7 @@ function App() {
                     ? { ...w, data: { ...w.data, details: d.data.details } } : w)));
                 return;
             }
-            if (d.type === 'show_window') { ipcRenderer?.send('window-show'); return; }
+            if (d.type === 'show_window') { windowControls?.show(); return; }
             if (d.type === 'system_focus') { setRightTab('system'); return; }
             if (d.type === 'computer_screenshot') { setComputer((c) => ({ ...c, shot: d.data.image })); return; }
             if (d.type === 'focus_nudge') { sfx.chirp(); setNudge({ id: Date.now(), ...d.data }); blueyTalk(d.data.text + (d.data.point_text ? ` Look at: "${d.data.point_text}"` : ''), 12000); return; }
@@ -271,7 +275,7 @@ function App() {
         });
         socket.on('wake_word_detected', () => {
             // Show window via IPC
-            ipcRenderer?.send('window-show');
+            windowControls?.show();
             // Auto-start voice if not already running
             if (!isConnectedRef.current) {
                 const idx = micDevices.findIndex((d) => d.deviceId === selectedMicId);
@@ -297,7 +301,7 @@ function App() {
 
         return () => {
             clearInterval(t);
-            ['connect', 'disconnect', 'status', 'audio_data', 'error', 'transcription', 'tool_confirmation_request',
+            ['connect', 'disconnect', 'status', 'audio_data', 'error', 'transcription', 'tool_confirmation_request', 'action_confirmation_request',
                 'widget_update', 'focus_state', 'focus_history', 'focus_ended', 'bluey_state', 'system_stats',
                 'memories_list', 'memory_deleted', 'wake_word_detected', 'documents_list', 'rag_error',
                 'feedback_stats', 'feedback_list', 'datasets_list',
@@ -374,14 +378,24 @@ function App() {
     const resolveConfirm = (ok) => {
         const req = confirmQueue[0];
         if (!req) return;
-        socket.emit('resolve_confirmation', { id: req.id, confirmed: ok });
+        if (req.kind === 'action') {
+            socket.emit('resolve_action_confirmation', {
+                id: req.id, action: req.action,
+                approval_ticket: req.approval_ticket, approved: ok,
+            });
+        } else {
+            socket.emit('resolve_confirmation', {
+                id: req.id, tool: req.tool, args: req.args || {},
+                approval_ticket: req.approval_ticket, confirmed: ok,
+            });
+        }
         setConfirmQueue((q) => q.slice(1));
     };
     const focusControl = (action) => socket.emit('focus_control', { action });
     const openInbox = () => { setShowInbox(true); socket.emit('fetch_today_emails'); };
 
     const handleClose = () => {
-        const close = () => ipcRenderer?.send('window-close');
+        const close = () => windowControls?.close();
         if (socket.connected) { socket.emit('shutdown', {}, close); setTimeout(close, 500); } else close();
     };
 
@@ -440,8 +454,8 @@ function App() {
                         <span className="text-violet-200">{clock.toLocaleTimeString()}</span>
                     </span>
                     <div className="flex gap-1" style={{ WebkitAppRegion: 'no-drag' }}>
-                        <button aria-label="Minimise" title="Minimise" onClick={() => ipcRenderer?.send('window-minimize')} className="p-1.5 rounded hover:bg-white/10 text-slate-300"><Minus size={16} /></button>
-                        <button aria-label="Maximise" title="Maximise" onClick={() => ipcRenderer?.send('window-maximize')} className="p-1.5 rounded hover:bg-white/10 text-slate-300"><Maximize size={14} /></button>
+                        <button aria-label="Minimise" title="Minimise" onClick={() => windowControls?.minimize()} className="p-1.5 rounded hover:bg-white/10 text-slate-300"><Minus size={16} /></button>
+                        <button aria-label="Maximise" title="Maximise" onClick={() => windowControls?.maximize()} className="p-1.5 rounded hover:bg-white/10 text-slate-300"><Maximize size={14} /></button>
                         <button aria-label="Close" title="Close" onClick={handleClose} className="p-1.5 rounded hover:bg-rose-500/20 text-rose-300"><X size={16} /></button>
                     </div>
                 </header>

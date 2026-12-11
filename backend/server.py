@@ -6,11 +6,16 @@ if sys.platform == 'win32':
 
 import socketio
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, Header, HTTPException
 import os
 import json
 
 from dotenv import load_dotenv
+from session_auth import SessionManager
+from approval_tickets import ApprovalTicketManager
+from action_authorization import ActionAuthorizationGate, CONFIRMATION_REQUIRED, OWNER_ONLY
+from payload_validation import valid_event_payload
+from safe_logging import user_input_summary, exception_summary
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_DIR = os.path.dirname(_BACKEND_DIR)
@@ -32,9 +37,55 @@ ALLOWED_ORIGINS = [
     "http://localhost:5173", "http://127.0.0.1:5173",   # Vite dev server
     "file://",                                           # packaged Electron build
 ]
-sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins=ALLOWED_ORIGINS)
+SESSION_MANAGER = SessionManager()
+SESSION_CONFIGURED = SESSION_MANAGER.configure(os.getenv("NEXORA_SESSION_TOKEN"))
+APPROVAL_TICKETS = ApprovalTicketManager()
+ACTION_GATE = ActionAuthorizationGate(APPROVAL_TICKETS)
+
+
+class SessionBoundAsyncServer(socketio.AsyncServer):
+    """Fail closed for every Socket.IO event after handshake or expiry."""
+    async def _trigger_event(self, event, namespace, *args):
+        if event not in {"connect", "disconnect"} and args:
+            sid = args[0]
+            if not SESSION_MANAGER.validate_socket(sid):
+                try:
+                    await self.disconnect(sid, namespace=namespace)
+                except Exception:
+                    pass
+                return None
+            if len(args) > 1 and not valid_event_payload(args[1]):
+                return None
+        return await super()._trigger_event(event, namespace, *args)
+
+
+sio = SessionBoundAsyncServer(async_mode='asgi', cors_allowed_origins=ALLOWED_ORIGINS)
 app = FastAPI()
 app_socketio = socketio.ASGIApp(sio, app)
+
+
+def require_http_session(x_nexora_session: str = Header(default="")):
+    if not SESSION_MANAGER.validate_token(x_nexora_session):
+        raise HTTPException(status_code=401, detail="Unauthenticated session")
+    return True
+
+
+async def _action_guard(sid, action, arguments=None, preview=None):
+    """Authorize a sensitive action or place it behind the existing UI gate."""
+    arguments = arguments if isinstance(arguments, dict) else {}
+    policy = ACTION_GATE.policy(action)
+    if policy not in {CONFIRMATION_REQUIRED, OWNER_ONLY}:
+        return True
+    if ACTION_GATE.consume_authorization(sid, action, arguments):
+        return True
+    try:
+        payload = ACTION_GATE.request(sid, action, arguments, preview=preview)
+    except ValueError:
+        await sio.emit('action_authorization_result', {
+            'status': 'rejected', 'action': action, 'reason': 'duplicate_request'}, room=sid)
+        return False
+    await sio.emit('action_confirmation_request', payload, room=sid)
+    return False
 
 MAIN_LOOP = None  # set at startup; worker threads (events, file watcher, wake word) emit through it
 
@@ -375,7 +426,7 @@ async def bluey_ask(request: Request):
 
 
 @app.get("/proactive/stats")
-async def proactive_stats():
+async def proactive_stats(_authenticated: bool = Depends(require_http_session)):
     """Research evidence endpoint: engine stats + last decisions (for the report)."""
     log_path = ada.ProactiveEngine().evidence_file
     entries = []
@@ -392,7 +443,10 @@ async def proactive_stats():
     return {"stats": stats, "recent": entries}
 
 @sio.event
-async def connect(sid, environ):
+async def connect(sid, environ, auth=None):
+    token = auth.get("token") if isinstance(auth, dict) else None
+    if not SESSION_MANAGER.register_socket(sid, token):
+        return False
     print(f"Client connected: {sid}")
     connected_clients.add(sid)
     await sio.emit('focus_state', focus_engine.state(), room=sid)
@@ -400,6 +454,8 @@ async def connect(sid, environ):
 
 @sio.event
 async def disconnect(sid):
+    SESSION_MANAGER.unregister_socket(sid)
+    ACTION_GATE.invalidate_session(sid)
     print(f"Client disconnected: {sid}")
     connected_clients.discard(sid)
     if not connected_clients and focus_engine.session:
@@ -441,7 +497,13 @@ async def start_audio(sid, data=None):
 
     def on_tool_confirmation(data):
         print(f"Requesting confirmation for tool: {data.get('tool')}")
-        asyncio.create_task(sio.emit('tool_confirmation_request', data))
+        async def deliver_confirmation():
+            for client_sid in list(connected_clients):
+                payload = dict(data or {})
+                payload["approval_ticket"] = APPROVAL_TICKETS.issue(
+                    client_sid, payload.get("id", ""), payload.get("tool", ""), payload.get("args", {}))
+                await sio.emit('tool_confirmation_request', payload, room=client_sid)
+        asyncio.create_task(deliver_confirmation())
 
     def on_error(msg):
         print(f"Sending Error to frontend: {msg}")
@@ -564,15 +626,50 @@ async def user_input(sid, data):
     if audio_loop and audio_loop.session:
         text = data.get('text', '') if data else ''
         if text:
-            print(f"[SERVER] User text input: {text}")
+            print(f"[SERVER] {user_input_summary('User text input', text)}")
             audio_loop.signals.text_active = True
             audio_loop.signals.last_text_activity = __import__('time').time()
             await audio_loop.send_text(text)
 
 @sio.event
 async def resolve_confirmation(sid, data):
-    if audio_loop:
-        audio_loop.resolve_tool_confirmation(data.get('id'), data.get('confirmed', False))
+    if not audio_loop or not isinstance(data, dict):
+        return
+    request_id = data.get('id')
+    if not APPROVAL_TICKETS.consume(data.get('approval_ticket'), sid, request_id,
+                                    data.get('tool', ''), data.get('args', {})):
+        return
+    audio_loop.resolve_tool_confirmation(request_id, bool(data.get('confirmed', False)))
+
+
+@sio.event
+async def resolve_action_confirmation(sid, data):
+    """Resolve a server-owned action ticket; the renderer never supplies args."""
+    if not isinstance(data, dict):
+        return
+    result = ACTION_GATE.resolve(
+        sid,
+        data.get('id', ''),
+        data.get('action', ''),
+        data.get('approval_ticket'),
+        bool(data.get('approved', False)),
+    )
+    if result.get('status') != 'approved':
+        await sio.emit('action_authorization_result', {
+            'status': result.get('status', 'rejected'),
+            'action': data.get('action', ''),
+            'reason': result.get('reason'),
+        }, room=sid)
+        return
+    action = result['action']
+    handler = globals().get(action)
+    if not callable(handler):
+        await sio.emit('action_authorization_result', {
+            'status': 'rejected', 'action': action, 'reason': 'unclassified_action'}, room=sid)
+        return
+    ACTION_GATE.authorize_once(sid, action, result['arguments'])
+    await handler(sid, result['arguments'])
+    await sio.emit('action_authorization_result', {'status': 'executed', 'action': action}, room=sid)
 
 @sio.event
 async def send_message(sid, data):
@@ -580,13 +677,13 @@ async def send_message(sid, data):
     if audio_loop and audio_loop.session:
         message = data.get('message', '')
         if message:
-            print(f"[CHAT] Message from frontend: {message[:80]}...")
+            print(f"[CHAT] {user_input_summary('Frontend message', message)}")
             audio_loop.signals.text_active = True
             audio_loop.signals.last_text_activity = __import__('time').time()
             try:
                 await audio_loop.session.send(input=message, end_of_turn=True)
             except Exception as e:
-                print(f"[CHAT] Error sending message: {e}")
+                print(f"[CHAT] {exception_summary('Message send', e)}")
                 await sio.emit('error', {'msg': f"Failed to send message: {e}"})
     else:
         print("[CHAT] Cannot send message: Audio loop not running or no session.")
@@ -727,6 +824,8 @@ async def new_email(sid, data):
     """Sends a new email from the compose window."""
     if not data:
         return
+    if not await _action_guard(sid, 'new_email', data, preview=data):
+        return
     to = data.get("to", "").strip()
     subject = data.get("subject", "").strip()
     body = data.get("body", "").strip()
@@ -796,6 +895,8 @@ def _bluey_quit():
 @sio.event
 async def computer_resume(sid, data=None):
     """Lift the emergency stop so Nexora may use mouse/keyboard again."""
+    if not await _action_guard(sid, 'computer_resume', data or {}):
+        return
     from computer_bridge import resume_control
     resume_control()
     await sio.emit('widget_update', {'type': 'computer_control', 'data': {
@@ -805,6 +906,8 @@ async def computer_resume(sid, data=None):
 @sio.event
 async def update_settings(sid, data):
     global SETTINGS
+    if not await _action_guard(sid, 'update_settings', data or {}, preview=data or {}):
+        return
     if data:
         for k, v in data.items():
             if k == "tool_permissions" and isinstance(v, dict):
@@ -897,6 +1000,8 @@ async def get_memories(sid, data=None):
 
 @sio.event
 async def delete_memory(sid, data=None):
+    if not await _action_guard(sid, 'delete_memory', data or {}):
+        return
     mid = (data or {}).get('id')
     if mid is not None:
         ok = await asyncio.to_thread(memory_engine.delete_memory, mid)
@@ -935,6 +1040,8 @@ async def list_documents(sid, data=None):
 
 @sio.event
 async def delete_document(sid, data=None):
+    if not await _action_guard(sid, 'delete_document', data or {}):
+        return
     if not rag_engine:
         return
     filename = (data or {}).get('filename')
@@ -1015,6 +1122,8 @@ async def list_datasets(sid, data=None):
 
 @sio.event
 async def create_mission(sid, data=None):
+    if not await _action_guard(sid, 'create_mission', data or {}):
+        return
     if not mission_engine:
         await sio.emit('mission_error', {'error': 'Mission engine unavailable'}, room=sid)
         return
@@ -1029,6 +1138,8 @@ async def create_mission(sid, data=None):
 
 @sio.event
 async def execute_mission(sid, data=None):
+    if not await _action_guard(sid, 'execute_mission', data or {}):
+        return
     if not mission_engine: return
     mission_id = (data or {}).get('mission_id')
     if mission_id:
@@ -1036,6 +1147,8 @@ async def execute_mission(sid, data=None):
 
 @sio.event
 async def cancel_mission(sid, data=None):
+    if not await _action_guard(sid, 'cancel_mission', data or {}):
+        return
     if not mission_engine: return
     mission_id = (data or {}).get('mission_id')
     if mission_id:
@@ -1044,12 +1157,16 @@ async def cancel_mission(sid, data=None):
 
 @sio.event
 async def pause_mission(sid, data=None):
+    if not await _action_guard(sid, 'pause_mission', data or {}):
+        return
     if not mission_engine: return
     mission_engine.pause_mission((data or {}).get('mission_id'))
     await sio.emit('missions_list', {'missions': await asyncio.to_thread(mission_engine.list_missions)}, room=sid)
 
 @sio.event
 async def resume_mission(sid, data=None):
+    if not await _action_guard(sid, 'resume_mission', data or {}):
+        return
     if not mission_engine: return
     mid = (data or {}).get('mission_id')
     if mid and mission_engine.resume_mission(mid):
@@ -1081,6 +1198,8 @@ async def _send_rules(sid=None):
 
 @sio.event
 async def add_event_rule(sid, data=None):
+    if not await _action_guard(sid, 'add_event_rule', data or {}):
+        return
     if not event_engine: return
     try:   # a rule the user builds in the EVENTS tab is approved by its author
         await asyncio.to_thread(event_engine.add_rule, data or {}, True)
@@ -1091,12 +1210,16 @@ async def add_event_rule(sid, data=None):
 
 @sio.event
 async def approve_event_rule(sid, data=None):
+    if not await _action_guard(sid, 'approve_event_rule', data or {}):
+        return
     if not event_engine: return
     await asyncio.to_thread(event_engine.approve_rule, (data or {}).get('rule_id'))
     await _send_rules(sid)
 
 @sio.event
 async def revoke_event_rule(sid, data=None):
+    if not await _action_guard(sid, 'revoke_event_rule', data or {}):
+        return
     if not event_engine: return
     await asyncio.to_thread(event_engine.revoke_rule, (data or {}).get('rule_id'))
     await _send_rules(sid)
@@ -1110,6 +1233,8 @@ async def dry_run_event_rule(sid, data=None):
 
 @sio.event
 async def remove_event_rule(sid, data=None):
+    if not await _action_guard(sid, 'remove_event_rule', data or {}):
+        return
     if not event_engine: return
     await asyncio.to_thread(event_engine.remove_rule, (data or {}).get('rule_id'))
     rules = await asyncio.to_thread(event_engine.list_rules)
@@ -1117,6 +1242,8 @@ async def remove_event_rule(sid, data=None):
 
 @sio.event
 async def toggle_event_rule(sid, data=None):
+    if not await _action_guard(sid, 'toggle_event_rule', data or {}):
+        return
     if not event_engine: return
     data = data or {}
     if data.get('enabled'):
@@ -1138,6 +1265,8 @@ async def list_event_rules(sid, data=None):
 
 @sio.event
 async def fire_event_rule(sid, data=None):
+    if not await _action_guard(sid, 'fire_event_rule', data or {}):
+        return
     if not event_engine: return
     rule_id = (data or {}).get('rule_id')
     if rule_id:
@@ -1156,6 +1285,8 @@ async def get_knowledge_graph(sid, data=None):
 
 @sio.event
 async def add_kg_entity(sid, data=None):
+    if not await _action_guard(sid, 'add_kg_entity', data or {}):
+        return
     if not kg_engine: return
     data = data or {}
     node_id = await asyncio.to_thread(kg_engine.add_entity, data.get('name', 'Unknown'), data.get('entity_type', 'concept'), data.get('properties', {}))
@@ -1165,6 +1296,8 @@ async def add_kg_entity(sid, data=None):
 
 @sio.event
 async def delete_kg_entity(sid, data=None):
+    if not await _action_guard(sid, 'delete_kg_entity', data or {}):
+        return
     if not kg_engine: return
     node_id = (data or {}).get('node_id')
     if node_id:
@@ -1227,6 +1360,8 @@ _EVAL_RUNNING = {'on': False}
 @sio.event
 async def run_evaluation(sid, data=None):
     """Offline suites only from the UI (no API spend). The online tool-selection suite is CLI-only."""
+    if not await _action_guard(sid, 'run_evaluation', data or {}):
+        return
     if _EVAL_RUNNING['on']:
         await sio.emit('eval_results', {'running': True}, room=sid)
         return
@@ -1264,6 +1399,8 @@ except Exception as _diag_err:
 
 @sio.event
 async def run_diagnostics(sid, data=None):
+    if not await _action_guard(sid, 'run_diagnostics', data or {}):
+        return
     if not diag_engine:
         await sio.emit('diagnostics_report', {'error': 'Diagnostics unavailable'}, room=sid)
         return

@@ -26,6 +26,7 @@ from datetime import datetime
 from proactive import ActivitySignals, ProactiveEngine, build_spoken_prompt
 from computer_bridge import call_computer_tool, ALLOWED_COMPUTER_TOOLS
 from memory import memory as memory_engine
+from safe_logging import user_input_summary
 
 try:
     from rag_engine import rag as rag_engine
@@ -615,7 +616,7 @@ class AudioLoop:
 
                                 elif fc.name == "show_email":
                                     query = fc.args.get("query", "latest")
-                                    print(f"[ADA DEBUG] [TOOL] Tool Call: 'show_email' query={query!r}")
+                                    print(f"[ADA DEBUG] [TOOL] {user_input_summary('show_email query', query)}")
                                     result = await asyncio.wait_for(self.email_agent.get_email(query), timeout=45.0)
                                     if "error" in result:
                                         result_str = result["error"]
@@ -641,7 +642,7 @@ class AudioLoop:
                                 elif fc.name == "reply_to_email":
                                     body = fc.args.get("body", "")
                                     query = (fc.args.get("query") or "").strip()
-                                    print(f"[ADA DEBUG] [TOOL] Tool Call: 'reply_to_email' query={query!r}")
+                                    print(f"[ADA DEBUG] [TOOL] {user_input_summary('reply_to_email query', query)}")
                                     original = self.open_email if not query else None
                                     if original is None:
                                         found = await asyncio.wait_for(self.email_agent.get_email(query or "latest"), timeout=45.0)
@@ -672,7 +673,7 @@ class AudioLoop:
                                     body = fc.args["body"]
                                     priority = fc.args.get("priority", "normal")
                                     cc = fc.args.get("cc")
-                                    print(f"[ADA DEBUG] [TOOL] Tool Call: 'send_email' To='{to}' Subject='{subject}' Priority={priority}")
+                                    print(f"[ADA DEBUG] [TOOL] send_email requested priority={priority}")
                                     result = await asyncio.wait_for(self.email_agent.send_email(to, subject, body, priority=priority, cc=cc), timeout=30.0)
                                     if "error" in result:
                                         result_str = result["error"]
@@ -777,7 +778,7 @@ class AudioLoop:
                                         id=fc.id, name=fc.name, response={"result": result_str}))
 
                                 elif fc.name.startswith("computer_"):
-                                    print(f"[ADA DEBUG] [TOOL] Tool Call: '{fc.name}' args={fc.args}")
+                                    print(f"[ADA DEBUG] [TOOL] Tool Call: '{fc.name}' (arguments redacted)")
                                     self._push_widget("computer_control", {"state": "active", "tool": fc.name})
                                     result = await asyncio.wait_for(
                                         call_computer_tool(fc.name, dict(fc.args or {})), timeout=60.0)
@@ -1193,7 +1194,7 @@ class AudioLoop:
 
                     if not is_reconnect:
                         if start_message:
-                            print(f"[ADA DEBUG] [INFO] Sending start message: {start_message}")
+                            print("[ADA DEBUG] [INFO] Sending startup message")
                             await self.session.send(input=start_message, end_of_turn=True)
                         else:
                             print(f"[ADA DEBUG] [INFO] Auto-sending startup greeting cue")

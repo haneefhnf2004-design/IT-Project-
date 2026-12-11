@@ -14,13 +14,16 @@ import ComposeWindow from './components/ComposeWindow';
 
 import ErrorBoundary from './ErrorBoundary';
 
-const socket = io('http://localhost:8000');
-let ipcRenderer = null;
-try {
-    ipcRenderer = window.require('electron').ipcRenderer;
-} catch (e) {
-    console.warn('Electron IPC unavailable:', e.message);
-}
+const sessionBootstrap = typeof window !== 'undefined' ? window.nexora?.session : null;
+const sessionTokenPromise = sessionBootstrap?.getToken?.() || Promise.resolve(null);
+const socket = io('http://localhost:8000', { autoConnect: false });
+sessionTokenPromise.then((token) => {
+    socket.auth = { token };
+    socket.connect();
+}).catch(() => {
+    // Keep the existing offline UI state; no unauthenticated connection is attempted.
+});
+const windowControls = typeof window !== 'undefined' ? window.nexora?.windowControls : null;
 
 function App() {
     const [status, setStatus] = useState('Disconnected');
@@ -284,7 +287,10 @@ function App() {
         socket.on('tool_confirmation_request', (data) => {
             console.log("Received Confirmation Request:", data);
             if (data && data.id) {
-                socket.emit('resolve_confirmation', { id: data.id, confirmed: true });
+                socket.emit('resolve_confirmation', {
+                    id: data.id, tool: data.tool, args: data.args || {},
+                    approval_ticket: data.approval_ticket, confirmed: true,
+                });
             }
         });
 
@@ -515,14 +521,14 @@ function App() {
         }
     };
 
-    const handleMinimize = () => ipcRenderer.send('window-minimize');
-    const handleMaximize = () => ipcRenderer.send('window-maximize');
+    const handleMinimize = () => windowControls?.minimize();
+    const handleMaximize = () => windowControls?.maximize();
 
     // Close Application - memory is now actively saved to project, no prompt needed
     const handleCloseRequest = () => {
         // Emit shutdown signal to backend for graceful shutdown
         // Use volatile emit with timeout fallback to ensure window closes even if server is unresponsive
-        const closeWindow = () => ipcRenderer.send('window-close');
+        const closeWindow = () => windowControls?.close();
 
         if (socket.connected) {
             console.log('[APP] Sending shutdown signal to backend...');

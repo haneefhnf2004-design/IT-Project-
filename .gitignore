@@ -62,3 +62,6 @@ apa_launch.log
 /Pin on overlay v*
 .claude/
 icst-lms-redesign/
+
+# Local credentials
+_creds.py
